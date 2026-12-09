@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { readFile, audit, saveProof, writeOnce } from './archive/files.js';
 import { confirmProof, encodeProof, inspectProof, MAX_PROOF_BYTES } from './archive/proof.js';
 import { makeVolume, readVolume, MAX_VOLUME_BYTES } from './archive/volume.js';
+import { makeHandoff, readHandoff, replayHandoff, MAX_HANDOFF_BYTES, SEGMENT_CAP, LEGACY_FRAME_BYTES } from './handoff/handoff.js';
 import { trends } from './analysis/trends.js';
 import { assess, differences } from './analysis/assess.js';
 import { profile, request, type Profile } from './analysis/profile.js';
@@ -20,6 +21,9 @@ const help={
     'trend <case> <request>',
     'volume <output-directory> <packet> [packet ...]',
     'inspect-volume <volume>',
+    'handoff <output-directory> <packet> [packet ...]',
+    'inspect-handoff <volume>',
+    'replay-handoff <volume> <packet> [packet ...]',
     'assess <case> <request>',
     'compare <before-case> <after-case> <request>',
     'rewrite <packet> <compact|plain> <output-directory>',
@@ -101,6 +105,45 @@ export async function execute(command:string,args:string[]):Promise<{output:unkn
       count(args,1);
       const {packets,...summary}=readVolume(await readFile(args[0]!,MAX_VOLUME_BYTES));
       return {output:summary};
+    }
+    case 'handoff': {
+      count(args,2,25);
+      const inputs:Buffer[]=[];
+      let total=0;
+      for (const name of args.slice(1)) {
+        const file=await readFile(name,MAX_PACKAGE_BYTES);
+        total+=file.length;
+        if (total>12*MAX_PACKAGE_BYTES) throw new RecordError('handoff-budget','input files exceed handoff budget');
+        inputs.push(file);
+      }
+      const out=makeHandoff(inputs);
+      const saved=await writeOnce(args[0]!,sha(out)+'.tch',out);
+      const summary=readHandoff(out);
+      return {
+        output:{
+          ...saved,bytes:out.length,frameLimit:LEGACY_FRAME_BYTES,segmentCap:SEGMENT_CAP,
+          sources:summary.sources.length,segments:summary.segments.length,readings:summary.readings,
+        },
+      };
+    }
+    case 'inspect-handoff': {
+      count(args,1);
+      const {packets,...summary}=readHandoff(await readFile(args[0]!,MAX_HANDOFF_BYTES));
+      return {output:summary};
+    }
+    case 'replay-handoff': {
+      count(args,2,25);
+      const volume=await readFile(args[0]!,MAX_HANDOFF_BYTES);
+      const sources:Buffer[]=[];
+      let total=0;
+      for (const name of args.slice(1)) {
+        const file=await readFile(name,MAX_PACKAGE_BYTES);
+        total+=file.length;
+        if (total>12*MAX_PACKAGE_BYTES) throw new RecordError('handoff-budget','source files exceed handoff budget');
+        sources.push(file);
+      }
+      const checked=replayHandoff(volume,sources);
+      return {output:{replayed:true,digest:checked.digest,segments:checked.segments.length,readings:checked.readings}};
     }
     case 'trend': {
       count(args,2);

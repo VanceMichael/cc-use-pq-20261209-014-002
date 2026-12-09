@@ -11,6 +11,8 @@ import { assess } from '../src/analysis/assess.js';
 import { profile, request } from '../src/analysis/profile.js';
 import { sha } from '../src/input.js';
 import { campaign, chamber, flat, frame, packet, plan, ready, requestData } from '../examples/material.js';
+import { makeHandoff, readHandoff } from '../src/handoff/handoff.js';
+import type { Sample } from '../src/protocol/samples.js';
 
 async function root(t:{after(fn:()=>Promise<void>):void}) {
   const dir=await mkdtemp(join(tmpdir(),'thermal-archive-'));
@@ -135,4 +137,34 @@ test('failed export cannot mask ambiguous readings by silently choosing a new pr
   const b=await execute('export',[config,req,join(dir,'sealed')]);
   assert.equal(b.denied,undefined);
   assert.equal((await readdir(join(dir,'sealed'))).length,1);
+});
+
+test('handoff command writes signable legacy segments and replay locates the same ranges',async t=>{
+  const dir=await root(t);
+  const readings:Sample[]=Array.from({length:256},(_,i)=>({temp:350+(i%7),state:i%11?'reading':'door'}));
+  const big=packet([
+    frame('upper',1,1000,readings,1,'runs'),
+    frame('lower',1,1000,readings.map(x=>({...x,temp:x.temp-40})),2,'delta'),
+  ]);
+  const source=join(dir,'big.tcb');
+  await writeFile(source,big);
+  const made=await execute('handoff',[join(dir,'legacy'),source,source]);
+  const summary=made.output as {file:string;bytes:number;frameLimit:number;segmentCap:number;segments:number};
+  assert.equal(summary.frameLimit,256);
+  assert.equal(summary.segmentCap,97);
+  assert.equal(summary.segments,6);
+  const inspected=await execute('inspect-handoff',[summary.file]);
+  const detail=inspected.output as ReturnType<typeof readHandoff>;
+  assert.equal(detail.segments.length,6);
+  assert.ok(detail.segments.every(s=>s.origin.sourcePacket===readHandoff(makeHandoff([big])).segments[0]!.origin.sourcePacket));
+  assert.deepEqual(detail.segments.map(s=>[s.origin.sampleStart,s.origin.sampleEnd]).slice(0,3),[[0,97],[97,194],[194,256]]);
+  const replay=await execute('replay-handoff',[summary.file,source]);
+  assert.equal((replay.output as {replayed:boolean}).replayed,true);
+  const other=join(dir,'other.tcb');
+  await writeFile(other,packet([frame('upper',1,1000,readings.map((x,i)=>i?x:{...x,temp:999})),frame('lower',1,1000,readings)],99));
+  await assert.rejects(execute('replay-handoff',[summary.file,other]),/do not reproduce/);
+  const damaged=Buffer.from(big.subarray(0,-1));
+  const bad=join(dir,'damaged.tcb');
+  await writeFile(bad,damaged);
+  await assert.rejects(execute('handoff',[join(dir,'nope'),bad]),/digest|unverified/);
 });
